@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import discord
 from dotenv import load_dotenv
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from pydantic_ai import Agent, ModelSettings
+from pydantic_ai import Agent, ModelSettings, RunContext
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -33,7 +34,10 @@ from .tools import bash
 
 AUTH_PATH = Path.home() / ".config/chatgpt-subscription/auth.json"
 TEMPLATES_PATH = Path("templates")
+CONTEXT_TEMPLATE = "context.md.jinja"
+MAX_HISTORIES = 500
 INTENTS = discord.Intents.default()
+INTENTS.members = True
 INTENTS.message_content = True
 
 
@@ -90,6 +94,21 @@ async def resolve_parent(message: discord.Message) -> discord.Message | None:
         return None
 
 
+def resolve_member_name(message: discord.Message) -> str:
+    author = message.author
+
+    if isinstance(author, discord.Member):
+        return author.nick or author.display_name
+
+    if message.guild is not None:
+        member = message.guild.get_member(author.id)
+
+        if member is not None:
+            return member.nick or member.display_name
+
+    return author.display_name
+
+
 async def build_user_parts(message: discord.Message) -> list[UserContent]:
     text = (message.clean_content or message.content or "").strip()
     images: list[BinaryContent] = []
@@ -114,11 +133,8 @@ async def build_user_parts(message: discord.Message) -> list[UserContent]:
     if not text and not images:
         text = "[empty message]"
 
-    header = (
-        f"{message.author.display_name}: {text}"
-        if text
-        else f"{message.author.display_name}:"
-    )
+    author_name = resolve_member_name(message)
+    header = f"{author_name}: {text}" if text else f"{author_name}:"
 
     return [header, *images]
 
@@ -183,8 +199,9 @@ class DiscordBot(discord.Client):
     def __init__(
         self,
         name: str,
-        agent: Agent[None, str] | None,
+        agent: Agent[discord.Message, str] | None,
         *,
+        model_id: str | None,
         guild_id: int,
         owner_id: int,
         rate_limiter: RateLimiter,
@@ -196,11 +213,14 @@ class DiscordBot(discord.Client):
         )
 
         self.name = name
+        self.model_id = model_id
         self.agent = agent
         self.guild_id = guild_id
         self.owner_id = owner_id
         self.rate_limiter = rate_limiter
         self.cost = cost
+        self.static_instructions: str | None = None
+        self.histories: dict[int, list[ModelMessage]] = {}
 
         environment = Environment(
             loader=FileSystemLoader(TEMPLATES_PATH),
@@ -215,7 +235,33 @@ class DiscordBot(discord.Client):
             else environment.from_string(prompt)
         )
 
+        self.context_prompt = environment.get_template(CONTEXT_TEMPLATE)
+
+        if self.agent is not None:
+
+            @self.agent.instructions(name="context", on_change="append")
+            def channel_context(ctx: RunContext[discord.Message]) -> str:
+                now = datetime.now().astimezone()
+                members = (
+                    sorted(ctx.deps.guild.members, key=lambda member: member.id)
+                    if ctx.deps.guild is not None
+                    else []
+                )
+
+                return self.context_prompt.render(
+                    message=ctx.deps,
+                    members=members,
+                    today=now.strftime("%A, %B %d, %Y (%Z)"),
+                )
+
     async def on_ready(self) -> None:
+        if self.user is not None:
+            self.static_instructions = self.prompt.render(
+                name=self.name,
+                model_id=self.model_id,
+                user=self.user,
+            )
+
         print(f"Started {self.name} bot.")
 
     async def on_message(self, message: discord.Message) -> None:
@@ -255,21 +301,20 @@ class DiscordBot(discord.Client):
             )
             return
 
-        history, prompt = await build_reply_context(
-            message, self.user.id, first_parent=parent
-        )
-
-        instructions = self.prompt.render(
-            name=self.name,
-            user=self.user,
-            message=message,
-        )
+        if parent is not None and parent.id in self.histories:
+            history = self.histories[parent.id]
+            prompt = await build_user_parts(message)
+        else:
+            history, prompt = await build_reply_context(
+                message, self.user.id, first_parent=parent
+            )
 
         async with message.channel.typing():
             result = await self.agent.run(
                 prompt,
+                deps=message,
                 message_history=history,
-                instructions=instructions,
+                instructions=self.static_instructions,
             )
 
         usage = result.usage
@@ -287,7 +332,11 @@ class DiscordBot(discord.Client):
         output = result.output.strip()
 
         if output:
-            await message.reply(output[:2000], mention_author=False)
+            sent = await message.reply(output[:2000], mention_author=False)
+            self.histories[sent.id] = result.all_messages()
+
+            if len(self.histories) > MAX_HISTORIES:
+                self.histories.pop(next(iter(self.histories)))
 
 
 async def run_bot(bot: DiscordBot, token: str) -> None:
@@ -317,7 +366,10 @@ async def main() -> None:
             else None
         )
 
-        model_settings = ModelSettings(cache=True)
+        model_settings = ModelSettings(
+            cache=True,
+            framing_announcement="always",
+        )
 
         if account.reasoning_effort is not None:
             model_settings["thinking"] = account.reasoning_effort
@@ -325,6 +377,7 @@ async def main() -> None:
         agent = (
             Agent(
                 model=model,
+                deps_type=discord.Message,
                 model_settings=model_settings,
                 tools=[bash],
             )
@@ -337,6 +390,7 @@ async def main() -> None:
                 DiscordBot(
                     account.name,
                     agent,
+                    model_id=account.model,
                     guild_id=guild_id,
                     owner_id=owner_id,
                     rate_limiter=rate_limiter,
