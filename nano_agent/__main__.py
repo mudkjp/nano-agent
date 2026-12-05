@@ -29,6 +29,7 @@ from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from .config import DEFAULT_PROMPT, Config, ModelCost, Provider
 from .limiter import RateLimiter, Request, RequestContext
+from .tools import bash
 
 AUTH_PATH = Path.home() / ".config/chatgpt-subscription/auth.json"
 TEMPLATES_PATH = Path("templates")
@@ -325,6 +326,7 @@ async def main() -> None:
             Agent(
                 model=model,
                 model_settings=model_settings,
+                tools=[bash],
             )
             if model is not None
             else None
