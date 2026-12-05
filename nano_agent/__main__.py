@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+import aiohttp
 import discord
 from dotenv import load_dotenv
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -20,7 +21,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai_chatgpt import (
     OpenAIChatGPTCredentials,
@@ -30,7 +31,7 @@ from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from .config import DEFAULT_PROMPT, Config, ModelCost, Provider
 from .limiter import RateLimiter, Request, RequestContext
-from .tools import bash
+from .tools import DEFAULT_TIMEOUT, AgentDeps, bash, web_search
 
 AUTH_PATH = Path.home() / ".config/chatgpt-subscription/auth.json"
 TEMPLATES_PATH = Path("templates")
@@ -70,7 +71,13 @@ def build_model(
             return OpenAIResponsesModel(model, provider=chatgpt_provider)
 
         case "openrouter":
-            return OpenRouterModel(model, provider=OpenRouterProvider())
+            return OpenRouterModel(
+                model,
+                provider=OpenRouterProvider(),
+                settings=OpenRouterModelSettings(
+                    openrouter_provider={"sort": "price"},
+                ),
+            )
 
         case "google":
             return GoogleModel(model, provider=GoogleProvider())
@@ -199,13 +206,14 @@ class DiscordBot(discord.Client):
     def __init__(
         self,
         name: str,
-        agent: Agent[discord.Message, str] | None,
+        agent: Agent[AgentDeps, str] | None,
         *,
         model_id: str | None,
         guild_id: int,
         owner_id: int,
         rate_limiter: RateLimiter,
         cost: ModelCost,
+        session: aiohttp.ClientSession,
         prompt: str = "prompt.md.jinja",
     ) -> None:
         super().__init__(
@@ -219,6 +227,7 @@ class DiscordBot(discord.Client):
         self.owner_id = owner_id
         self.rate_limiter = rate_limiter
         self.cost = cost
+        self.session = session
         self.static_instructions: str | None = None
         self.histories: dict[int, list[ModelMessage]] = {}
 
@@ -240,16 +249,17 @@ class DiscordBot(discord.Client):
         if self.agent is not None:
 
             @self.agent.instructions(name="context", on_change="append")
-            def channel_context(ctx: RunContext[discord.Message]) -> str:
+            def channel_context(ctx: RunContext[AgentDeps]) -> str:
                 now = datetime.now().astimezone()
+                message = ctx.deps.message
                 members = (
-                    sorted(ctx.deps.guild.members, key=lambda member: member.id)
-                    if ctx.deps.guild is not None
+                    sorted(message.guild.members, key=lambda member: member.id)
+                    if message.guild is not None
                     else []
                 )
 
                 return self.context_prompt.render(
-                    message=ctx.deps,
+                    message=message,
                     members=members,
                     today=now.strftime("%A, %B %d, %Y (%Z)"),
                 )
@@ -312,7 +322,7 @@ class DiscordBot(discord.Client):
         async with message.channel.typing():
             result = await self.agent.run(
                 prompt,
-                deps=message,
+                deps=AgentDeps(message=message, session=self.session),
                 message_history=history,
                 instructions=self.static_instructions,
             )
@@ -352,56 +362,60 @@ async def main() -> None:
 
     config = Config.load()
     rate_limiter = RateLimiter.from_config(config.rate_limits)
-    bots: list[tuple[DiscordBot, str]] = []
+    timeout = aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT)
 
-    for account in config.accounts:
-        token = resolve_secret(account.discord_token)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        bots: list[tuple[DiscordBot, str]] = []
 
-        if not token:
-            continue
+        for account in config.accounts:
+            token = resolve_secret(account.discord_token)
 
-        model = (
-            build_model(account.provider, account.model, chatgpt_provider)
-            if account.provider and account.model
-            else None
-        )
+            if not token:
+                continue
 
-        model_settings = ModelSettings(
-            cache=True,
-            framing_announcement="always",
-        )
-
-        if account.reasoning_effort is not None:
-            model_settings["thinking"] = account.reasoning_effort
-
-        agent = (
-            Agent(
-                model=model,
-                deps_type=discord.Message,
-                model_settings=model_settings,
-                tools=[bash],
+            model = (
+                build_model(account.provider, account.model, chatgpt_provider)
+                if account.provider and account.model
+                else None
             )
-            if model is not None
-            else None
-        )
 
-        bots.append(
-            (
-                DiscordBot(
-                    account.name,
-                    agent,
-                    model_id=account.model,
-                    guild_id=guild_id,
-                    owner_id=owner_id,
-                    rate_limiter=rate_limiter,
-                    cost=account.cost,
-                    prompt=account.prompt or DEFAULT_PROMPT,
-                ),
-                token,
+            model_settings = ModelSettings(
+                cache=True,
+                framing_announcement="always",
             )
-        )
 
-    await asyncio.gather(*(run_bot(bot, token) for bot, token in bots))
+            if account.reasoning_effort is not None:
+                model_settings["thinking"] = account.reasoning_effort
+
+            agent = (
+                Agent(
+                    model=model,
+                    deps_type=AgentDeps,
+                    model_settings=model_settings,
+                    tools=[bash, web_search],
+                )
+                if model is not None
+                else None
+            )
+
+            bots.append(
+                (
+                    DiscordBot(
+                        account.name,
+                        agent,
+                        model_id=account.model,
+                        guild_id=guild_id,
+                        owner_id=owner_id,
+                        rate_limiter=rate_limiter,
+                        cost=account.cost,
+                        session=session,
+                        prompt=account.prompt or DEFAULT_PROMPT,
+                    ),
+                    token,
+                )
+            )
+
+        await asyncio.gather(*(run_bot(bot, token) for bot, token in bots))
 
 
 if __name__ == "__main__":

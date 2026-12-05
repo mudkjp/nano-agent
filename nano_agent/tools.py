@@ -1,8 +1,21 @@
 import asyncio
+from dataclasses import dataclass
+import os
 import shlex
+
+import aiohttp
+import discord
+from pydantic_ai import RunContext
 
 DEFAULT_TIMEOUT = 30.0
 MAX_OUTPUT_CHARS = 16_000
+EXA_SEARCH_URL = "https://api.exa.ai/search"
+
+
+@dataclass
+class AgentDeps:
+    message: discord.Message
+    session: aiohttp.ClientSession
 
 PASTA_ARGUMENTS = [
     "--quiet",
@@ -113,7 +126,7 @@ SANDBOX_SCRIPT = "\n".join(
 
 
 async def bash(command: str) -> str:
-    "Run a bash command in a sandboxed Linux environment with internet access."
+    """Run a bash command in a sandboxed Linux environment with internet access."""
     process = await asyncio.create_subprocess_exec(
         "pasta",
         *PASTA_ARGUMENTS,
@@ -150,6 +163,51 @@ async def bash(command: str) -> str:
         parts.append(f"exit code: {process.returncode}")
 
     output = "\n\n".join(parts) or "(no output)"
+
+    if len(output) > MAX_OUTPUT_CHARS:
+        return f"{output[:MAX_OUTPUT_CHARS]}\n...(truncated)"
+
+    return output
+
+
+async def web_search(
+    ctx: RunContext[AgentDeps], query: str, num_results: int = 5
+) -> str:
+    """Search the web using Exa and return relevant results with highlights."""
+    api_key = os.getenv("EXA_API_KEY")
+
+    if not api_key:
+        return "EXA_API_KEY is not set."
+
+    async with ctx.deps.session.post(
+        EXA_SEARCH_URL,
+        headers={"x-api-key": api_key},
+        json={
+            "query": query,
+            "type": "auto",
+            "numResults": max(1, min(num_results, 10)),
+            "contents": {"highlights": {"maxCharacters": 2000}},
+        },
+    ) as response:
+        response.raise_for_status()
+        data = await response.json()
+
+    results = data.get("results", [])
+
+    if not results:
+        return "No results found."
+
+    formatted: list[str] = []
+
+    for item in results:
+        title = item.get("title") or "(untitled)"
+        url = item.get("url") or ""
+        published = item.get("publishedDate")
+        highlights = "\n".join(item.get("highlights") or [])
+        header = f"{title} ({published})\n{url}" if published else f"{title}\n{url}"
+        formatted.append(f"{header}\n{highlights}" if highlights else header)
+
+    output = "\n\n".join(formatted)
 
     if len(output) > MAX_OUTPUT_CHARS:
         return f"{output[:MAX_OUTPUT_CHARS]}\n...(truncated)"
