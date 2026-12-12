@@ -1,6 +1,5 @@
 import asyncio
 from datetime import datetime
-import json
 import os
 from pathlib import Path
 
@@ -23,37 +22,19 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.openai_chatgpt import (
-    OpenAIChatGPTCredentials,
-    OpenAIChatGPTProvider,
-)
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from .config import DEFAULT_PROMPT, Config, ModelCost, Provider
 from .limiter import RateLimiter, Request, RequestContext
 from .tools import DEFAULT_TIMEOUT, AgentDeps, bash, web_search
 
-AUTH_PATH = Path.home() / ".config/chatgpt-subscription/auth.json"
 TEMPLATES_PATH = Path("templates")
 CONTEXT_TEMPLATE = "context.md.jinja"
 MAX_HISTORIES = 500
 INTENTS = discord.Intents.default()
 INTENTS.members = True
 INTENTS.message_content = True
-
-
-def load_chatgpt_credentials(path: Path = AUTH_PATH) -> OpenAIChatGPTCredentials:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    credentials = data["credentials"]
-    scopes = data.get("scopes", [])
-
-    return OpenAIChatGPTCredentials(
-        client_id=data["clientId"],
-        access_token=credentials["accessToken"],
-        refresh_token=credentials["refreshToken"],
-        id_token=data.get("idToken"),
-        scope=" ".join(scopes) if isinstance(scopes, list) else str(scopes),
-    )
 
 
 def resolve_secret(value: str) -> str | None:
@@ -63,12 +44,21 @@ def resolve_secret(value: str) -> str | None:
     return value.strip() or None
 
 
-def build_model(
-    provider: Provider, model: str, chatgpt_provider: OpenAIChatGPTProvider
-) -> Model:
+def build_model(provider: Provider, model: str) -> Model:
     match provider:
-        case "openai":
-            return OpenAIResponsesModel(model, provider=chatgpt_provider)
+        case "openai-compatible":
+            api_key = os.getenv("OPENAI_API_KEY")
+
+            if not api_key:
+                raise RuntimeError("OPENAI_API_KEY is required.")
+
+            return OpenAIResponsesModel(
+                model,
+                provider=OpenAIProvider(
+                    base_url=os.getenv("OPENAI_BASE_URL"),
+                    api_key=api_key,
+                ),
+            )
 
         case "openrouter":
             return OpenRouterModel(
@@ -358,9 +348,8 @@ async def main() -> None:
     guild_id = int(os.environ["GUILD_ID"])
     owner_id = int(os.environ["OWNER_ID"])
 
-    chatgpt_provider = OpenAIChatGPTProvider(load_chatgpt_credentials())
-
     config = Config.load()
+
     rate_limiter = RateLimiter.from_config(config.rate_limits)
     timeout = aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT)
 
@@ -374,7 +363,7 @@ async def main() -> None:
                 continue
 
             model = (
-                build_model(account.provider, account.model, chatgpt_provider)
+                build_model(account.provider, account.model)
                 if account.provider and account.model
                 else None
             )

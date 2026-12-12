@@ -9,7 +9,7 @@ CONFIG_PATH = Path("config.json")
 SCHEMA_PATH = Path("config.schema.json")
 DEFAULT_PROMPT = "prompt.md.jinja"
 
-type Provider = Literal["openai", "openrouter", "google"]
+type Provider = Literal["openai-compatible", "openrouter", "google"]
 
 
 class ModelCost(BaseModel, extra="forbid"):
