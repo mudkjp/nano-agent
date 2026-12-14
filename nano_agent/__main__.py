@@ -55,14 +55,9 @@ def create_instruction(
     return render
 
 
-def build_agent(account: AccountConfig) -> Agent[AgentDeps, str] | None:
-    if not (account.provider and account.model):
-        return None
-
-    if account.provider == "openai-compatible" and not os.getenv("OPENAI_API_KEY"):
+def build_agent(account: AccountConfig) -> Agent[AgentDeps, str]:
+    if account.provider == "openai" and not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("OPENAI_API_KEY is required.")
-
-    provider = "openai" if account.provider == "openai-compatible" else account.provider
 
     model_settings: OpenRouterModelSettings = {
         "cache": True,
@@ -76,7 +71,7 @@ def build_agent(account: AccountConfig) -> Agent[AgentDeps, str] | None:
         model_settings["thinking"] = account.reasoning_effort
 
     return Agent(
-        f"{provider}:{account.model}",
+        f"{account.provider}:{account.model}",
         deps_type=AgentDeps,
         model_settings=model_settings,
         instructions=[
@@ -105,7 +100,7 @@ async def resolve_parent(message: discord.Message) -> discord.Message | None:
 
 
 async def build_user_parts(message: discord.Message) -> list[UserContent]:
-    raw_text = (message.clean_content or message.content or "").strip()
+    raw_text = message.clean_content.strip()
     lines = [raw_text] if raw_text else []
     images: list[BinaryContent] = []
 
@@ -122,13 +117,8 @@ async def build_user_parts(message: discord.Message) -> list[UserContent]:
 
         lines.append(f"[Attachment: {attachment.url}]")
 
-    text = "\n".join(lines) or ("" if images else "[empty message]")
-    author = message.author
-
-    if not isinstance(author, discord.Member) and message.guild is not None:
-        author = message.guild.get_member(author.id) or author
-
-    return [f"{author.display_name}: {text}".rstrip(), *images]
+    text = "\n".join(lines)
+    return [f"{message.author.display_name}: {text}".rstrip(), *images]
 
 
 async def build_reply_context(
@@ -160,11 +150,7 @@ async def build_reply_context(
                     ModelRequest.user_text_prompt("[earlier message unavailable]")
                 )
 
-            content = "\n".join(
-                (m.clean_content or m.content or "").strip() or "[empty message]"
-                for m in group
-            )
-
+            content = "\n".join(m.clean_content.strip() for m in group)
             history.append(ModelResponse(parts=[TextPart(content=content)]))
         else:
             parts = [part for m in group for part in await build_user_parts(m)]
@@ -183,13 +169,10 @@ class DiscordBot(discord.Client):
         rate_limiter: RateLimiter,
         session: aiohttp.ClientSession,
     ) -> None:
+        super().__init__(intents=INTENTS)
+
         self.account = account
         self.agent = build_agent(account)
-
-        super().__init__(
-            intents=INTENTS if self.agent is not None else discord.Intents.none()
-        )
-
         self.guild_id = guild_id
         self.owner_id = owner_id
         self.rate_limiter = rate_limiter
@@ -209,12 +192,7 @@ class DiscordBot(discord.Client):
         print(f"Started {self.account.name} bot.")
 
     async def on_message(self, message: discord.Message) -> None:
-        if (
-            self.agent is None
-            or self.user is None
-            or message.author.id == self.user.id
-            or message.author.bot
-        ):
+        if self.user is None or message.author.id == self.user.id or message.author.bot:
             return
 
         if message.guild is None or message.guild.id != self.guild_id:
@@ -228,7 +206,7 @@ class DiscordBot(discord.Client):
             return
 
         if message.author.id != self.owner_id and not self.rate_limiter.can_use(
-            message.guild.id, message.author.id
+            user_id=message.author.id
         ):
             await message.reply(
                 "You have reached your usage limit. Please try again later.",
@@ -253,9 +231,8 @@ class DiscordBot(discord.Client):
             )
 
         self.rate_limiter.log_usage(
-            message.guild.id,
-            message.author.id,
-            self.account.cost.calculate(result.usage),
+            user_id=message.author.id,
+            cost=self.account.cost.calculate(result.usage),
         )
 
         output = result.output.strip()
@@ -270,7 +247,7 @@ class DiscordBot(discord.Client):
 
 async def run_bot(bot: DiscordBot) -> None:
     async with bot:
-        await bot.start(bot.account.discord_token)
+        await bot.start(os.environ[bot.account.discord_token])
 
 
 async def main() -> None:
@@ -288,7 +265,6 @@ async def main() -> None:
                 session=session,
             )
             for account in config.accounts
-            if account.discord_token
         ]
 
         await asyncio.gather(*(run_bot(bot) for bot in bots))

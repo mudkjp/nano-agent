@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 from typing import Literal
 
@@ -7,14 +6,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import RunUsage
 from pydantic_ai.settings import ThinkingLevel
 
-type Provider = Literal["openai-compatible", "openrouter", "google"]
-
-
-def resolve_secret(value: str) -> str:
-    if value.startswith("$"):
-        return (os.getenv(value[1:]) or "").strip()
-
-    return value.strip()
+type Provider = Literal["openai", "openrouter", "google"]
 
 
 class ModelCost(BaseModel, extra="forbid"):
@@ -39,7 +31,7 @@ class RateLimit(BaseModel, extra="forbid"):
 
 
 class RateLimitsConfig(BaseModel, extra="forbid"):
-    guild: list[RateLimit] = Field(default_factory=list)
+    global_: list[RateLimit] = Field(default_factory=list, alias="global")
     user: list[RateLimit] = Field(default_factory=list)
 
 
@@ -50,8 +42,8 @@ class ModelConfig(BaseModel, extra="forbid"):
 class AccountConfig(ModelConfig, extra="forbid"):
     name: str
     discord_token: str
-    provider: Provider | None = None
-    model: str | None = None
+    provider: Provider
+    model: str
     cost: ModelCost = Field(default_factory=ModelCost)
 
 
@@ -67,8 +59,6 @@ class Config(ModelConfig, extra="forbid"):
 
     def model_post_init(self, context: object) -> None:
         for account in self.accounts:
-            account.discord_token = resolve_secret(account.discord_token)
-
             for field in ModelConfig.model_fields:
                 if field not in account.model_fields_set:
                     setattr(account, field, getattr(self, field))

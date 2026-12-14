@@ -87,11 +87,11 @@ async def bash(command: str) -> str:
         "_",
         command,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
 
     try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+        output, _ = await asyncio.wait_for(
             process.communicate(), timeout=DEFAULT_TIMEOUT
         )
     except TimeoutError:
@@ -99,24 +99,16 @@ async def bash(command: str) -> str:
         await process.wait()
         return f"Command timed out after {DEFAULT_TIMEOUT:.0f}s."
 
-    stdout = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
-    parts: list[str] = []
+    text = output.decode(errors="replace").strip()
 
-    if stdout:
-        parts.append(stdout)
+    if process.returncode:
+        text = f"{text}\nExit code: {process.returncode}".lstrip()
 
-    if stderr:
-        parts.append(f"stderr:\n{stderr}")
-
-    if process.returncode != 0:
-        parts.append(f"exit code: {process.returncode}")
-
-    return truncate("\n\n".join(parts) or "(no output)")
+    return truncate(text or "(no output)")
 
 
 async def web_search(
-    ctx: RunContext[AgentDeps], query: str, num_results: int = 5
+    context: RunContext[AgentDeps], query: str, num_results: int = 5
 ) -> str:
     """Search the web using Exa and return relevant results with highlights."""
     api_key = os.getenv("EXA_API_KEY")
@@ -124,7 +116,7 @@ async def web_search(
     if not api_key:
         return "EXA_API_KEY is not set."
 
-    async with ctx.deps.http_session.post(
+    async with context.deps.http_session.post(
         EXA_SEARCH_URL,
         headers={"x-api-key": api_key},
         json={
