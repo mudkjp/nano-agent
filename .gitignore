@@ -1,4 +1,5 @@
-*.json
+config.json
+usage.json
 
 # Python-generated files
 __pycache__/

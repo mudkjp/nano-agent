@@ -1,0 +1,186 @@
+{
+    "$defs": {
+        "AccountConfig": {
+            "additionalProperties": false,
+            "properties": {
+                "reasoning_effort": {
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "enum": [
+                                "minimal",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ],
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "title": "Reasoning Effort"
+                },
+                "name": {
+                    "title": "Name",
+                    "type": "string"
+                },
+                "discord_token": {
+                    "title": "Discord Token",
+                    "type": "string"
+                },
+                "provider": {
+                    "$ref": "#/$defs/Provider"
+                },
+                "model": {
+                    "title": "Model",
+                    "type": "string"
+                },
+                "cost": {
+                    "$ref": "#/$defs/ModelCost"
+                }
+            },
+            "required": [
+                "name",
+                "discord_token",
+                "provider",
+                "model"
+            ],
+            "title": "AccountConfig",
+            "type": "object"
+        },
+        "ModelCost": {
+            "additionalProperties": false,
+            "properties": {
+                "input": {
+                    "default": 0.0,
+                    "title": "Input",
+                    "type": "number"
+                },
+                "cached_input": {
+                    "anyOf": [
+                        {
+                            "type": "number"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "title": "Cached Input"
+                },
+                "output": {
+                    "default": 0.0,
+                    "title": "Output",
+                    "type": "number"
+                }
+            },
+            "title": "ModelCost",
+            "type": "object"
+        },
+        "Provider": {
+            "enum": [
+                "openai",
+                "openrouter",
+                "google"
+            ],
+            "type": "string"
+        },
+        "RateLimit": {
+            "additionalProperties": false,
+            "properties": {
+                "max_cost": {
+                    "title": "Max Cost",
+                    "type": "number"
+                },
+                "period": {
+                    "title": "Period",
+                    "type": "number"
+                }
+            },
+            "required": [
+                "max_cost",
+                "period"
+            ],
+            "title": "RateLimit",
+            "type": "object"
+        },
+        "RateLimitsConfig": {
+            "additionalProperties": false,
+            "properties": {
+                "global": {
+                    "items": {
+                        "$ref": "#/$defs/RateLimit"
+                    },
+                    "title": "Global",
+                    "type": "array"
+                },
+                "user": {
+                    "items": {
+                        "$ref": "#/$defs/RateLimit"
+                    },
+                    "title": "User",
+                    "type": "array"
+                }
+            },
+            "title": "RateLimitsConfig",
+            "type": "object"
+        }
+    },
+    "additionalProperties": false,
+    "properties": {
+        "reasoning_effort": {
+            "anyOf": [
+                {
+                    "type": "boolean"
+                },
+                {
+                    "enum": [
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                    ],
+                    "type": "string"
+                },
+                {
+                    "type": "null"
+                }
+            ],
+            "default": null,
+            "title": "Reasoning Effort"
+        },
+        "guild_id": {
+            "title": "Guild Id",
+            "type": "integer"
+        },
+        "owner_id": {
+            "title": "Owner Id",
+            "type": "integer"
+        },
+        "rate_limits": {
+            "$ref": "#/$defs/RateLimitsConfig"
+        },
+        "accounts": {
+            "items": {
+                "$ref": "#/$defs/AccountConfig"
+            },
+            "title": "Accounts",
+            "type": "array"
+        }
+    },
+    "required": [
+        "guild_id",
+        "owner_id",
+        "accounts"
+    ],
+    "title": "Config",
+    "type": "object"
+}

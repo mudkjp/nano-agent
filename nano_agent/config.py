@@ -65,5 +65,6 @@ class Config(ModelConfig, extra="forbid"):
 
 
 if __name__ == "__main__":
-    schema = json.dumps(Config.model_json_schema(), indent=4)
-    Path("config.schema.json").write_text(f"{schema}\n", encoding="utf-8")
+    Path("config.schema.json").write_text(
+        json.dumps(Config.model_json_schema(), indent=4), encoding="utf-8"
+    )
