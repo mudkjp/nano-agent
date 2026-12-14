@@ -8,7 +8,7 @@ from pathlib import Path
 import aiohttp
 import discord
 from dotenv import load_dotenv
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Template
 from pydantic_ai import (
     Agent,
     BinaryContent,
@@ -27,21 +27,17 @@ from .config import AccountConfig, Config
 from .limiter import RateLimiter
 from .tools import DEFAULT_TIMEOUT, AgentDeps, bash, web_search
 
-TEMPLATES_PATH = Path("templates")
 MAX_HISTORIES = 500
 
 INTENTS = discord.Intents.default()
 INTENTS.members = True
 INTENTS.message_content = True
 
-ENVIRONMENT = Environment(
-    loader=FileSystemLoader(TEMPLATES_PATH),
-    autoescape=select_autoescape(),
+PROMPT = Template(
+    Path("prompt.md.jinja").read_text(encoding="utf-8"),
     trim_blocks=True,
     lstrip_blocks=True,
 )
-
-PROMPT = ENVIRONMENT.get_template("prompt.md.jinja")
 
 
 def render_block(name: str, /, **variables: object) -> str:
