@@ -1,76 +1,93 @@
 import asyncio
-from datetime import datetime
 import os
+from collections.abc import Callable
+from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 
 import aiohttp
 import discord
 from dotenv import load_dotenv
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from pydantic_ai import Agent, ModelSettings, RunContext
-from pydantic_ai.messages import (
+from pydantic_ai import (
+    Agent,
     BinaryContent,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RunContext,
     TextPart,
     UserContent,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
+from pydantic_ai.models.openrouter import OpenRouterModelSettings
 
-from .config import DEFAULT_PROMPT, Config, ModelCost, Provider
-from .limiter import RateLimiter, Request, RequestContext
+from .config import AccountConfig, Config
+from .limiter import RateLimiter
 from .tools import DEFAULT_TIMEOUT, AgentDeps, bash, web_search
 
 TEMPLATES_PATH = Path("templates")
-CONTEXT_TEMPLATE = "context.md.jinja"
 MAX_HISTORIES = 500
+
 INTENTS = discord.Intents.default()
 INTENTS.members = True
 INTENTS.message_content = True
 
+ENVIRONMENT = Environment(
+    loader=FileSystemLoader(TEMPLATES_PATH),
+    autoescape=select_autoescape(),
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
 
-def resolve_secret(value: str) -> str | None:
-    if value.startswith("$"):
-        return os.getenv(value[1:])
-
-    return value.strip() or None
+PROMPT = ENVIRONMENT.get_template("prompt.md.jinja")
 
 
-def build_model(provider: Provider, model: str) -> Model:
-    match provider:
-        case "openai-compatible":
-            api_key = os.getenv("OPENAI_API_KEY")
+def render_block(name: str, /, **variables: object) -> str:
+    return "".join(PROMPT.blocks[name](PROMPT.new_context(variables))).strip()
 
-            if not api_key:
-                raise RuntimeError("OPENAI_API_KEY is required.")
 
-            return OpenAIResponsesModel(
-                model,
-                provider=OpenAIProvider(
-                    base_url=os.getenv("OPENAI_BASE_URL"),
-                    api_key=api_key,
-                ),
-            )
+def create_instruction(
+    name: str,
+) -> Callable[[RunContext[AgentDeps]], InstructionPart]:
+    def render(context: RunContext[AgentDeps]) -> InstructionPart:
+        today = datetime.now().astimezone().strftime("%A, %B %d, %Y (%Z)")
+        content = render_block(name, message=context.deps.message, today=today)
+        return InstructionPart(content, name=name, on_change="append")
 
-        case "openrouter":
-            return OpenRouterModel(
-                model,
-                provider=OpenRouterProvider(),
-                settings=OpenRouterModelSettings(
-                    openrouter_provider={"sort": "price"},
-                ),
-            )
+    return render
 
-        case "google":
-            return GoogleModel(model, provider=GoogleProvider())
+
+def build_agent(account: AccountConfig) -> Agent[AgentDeps, str] | None:
+    if not (account.provider and account.model):
+        return None
+
+    if account.provider == "openai-compatible" and not os.getenv("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY is required.")
+
+    provider = "openai" if account.provider == "openai-compatible" else account.provider
+
+    model_settings: OpenRouterModelSettings = {
+        "cache": True,
+        "framing_announcement": "always",
+    }
+
+    if account.provider == "openrouter":
+        model_settings["openrouter_provider"] = {"sort": "price"}
+
+    if account.reasoning_effort is not None:
+        model_settings["thinking"] = account.reasoning_effort
+
+    return Agent(
+        f"{provider}:{account.model}",
+        deps_type=AgentDeps,
+        model_settings=model_settings,
+        instructions=[
+            create_instruction(name) for name in PROMPT.blocks if name != "system"
+        ],
+        tools=[bash, web_search],
+    )
 
 
 async def resolve_parent(message: discord.Message) -> discord.Message | None:
@@ -87,29 +104,14 @@ async def resolve_parent(message: discord.Message) -> discord.Message | None:
 
     try:
         return await message.channel.fetch_message(reference.message_id)
-    except discord.NotFound, discord.Forbidden, discord.HTTPException:
+    except discord.HTTPException:
         return None
 
 
-def resolve_member_name(message: discord.Message) -> str:
-    author = message.author
-
-    if isinstance(author, discord.Member):
-        return author.nick or author.display_name
-
-    if message.guild is not None:
-        member = message.guild.get_member(author.id)
-
-        if member is not None:
-            return member.nick or member.display_name
-
-    return author.display_name
-
-
 async def build_user_parts(message: discord.Message) -> list[UserContent]:
-    text = (message.clean_content or message.content or "").strip()
+    raw_text = (message.clean_content or message.content or "").strip()
+    lines = [raw_text] if raw_text else []
     images: list[BinaryContent] = []
-    other_attachments: list[str] = []
 
     for attachment in message.attachments:
         media_type = (attachment.content_type or "").split(";", 1)[0].strip().lower()
@@ -118,22 +120,19 @@ async def build_user_parts(message: discord.Message) -> list[UserContent]:
             try:
                 data = await attachment.read()
                 images.append(BinaryContent(data=data, media_type=media_type))
+                continue
             except discord.HTTPException:
-                other_attachments.append(f"[Attachment: {attachment.url}]")
-        else:
-            other_attachments.append(f"[Attachment: {attachment.url}]")
+                pass
 
-    if other_attachments:
-        urls = "\n".join(other_attachments)
-        text = f"{text}\n{urls}" if text else urls
+        lines.append(f"[Attachment: {attachment.url}]")
 
-    if not text and not images:
-        text = "[empty message]"
+    text = "\n".join(lines) or ("" if images else "[empty message]")
+    author = message.author
 
-    author_name = resolve_member_name(message)
-    header = f"{author_name}: {text}" if text else f"{author_name}:"
+    if not isinstance(author, discord.Member) and message.guild is not None:
+        author = message.guild.get_member(author.id) or author
 
-    return [header, *images]
+    return [f"{author.display_name}: {text}".rstrip(), *images]
 
 
 async def build_reply_context(
@@ -144,49 +143,35 @@ async def build_reply_context(
     chain: list[discord.Message] = [message]
     seen_ids = {message.id}
     parent = first_parent
-    current = message
 
-    while True:
-        if parent is None:
-            parent = await resolve_parent(current)
-
-        if parent is None or parent.id in seen_ids:
+    while parent := parent or await resolve_parent(chain[-1]):
+        if parent.id in seen_ids:
             break
 
         chain.append(parent)
         seen_ids.add(parent.id)
-        current = parent
         parent = None
 
-    chain.reverse()
-    turns: list[tuple[str, list[UserContent]]] = []
-
-    for m in chain:
-        if m.author.id == bot_user_id:
-            role = "assistant"
-            text = (m.clean_content or m.content or "").strip()
-            parts: list[UserContent] = [text or "[empty message]"]
-        else:
-            role = "user"
-            parts = await build_user_parts(m)
-
-        if turns and turns[-1][0] == role:
-            turns[-1][1].extend(parts)
-        else:
-            turns.append((role, parts))
-
-    prompt = turns.pop()[1]
-
-    if turns and turns[0][0] == "assistant":
-        turns.insert(0, ("user", ["[earlier message unavailable]"]))
-
+    grouped = groupby(reversed(chain), key=lambda m: m.author.id == bot_user_id)
+    groups = [(is_bot, list(group)) for is_bot, group in grouped]
+    prompt = [part for m in groups.pop()[1] for part in await build_user_parts(m)]
     history: list[ModelMessage] = []
 
-    for role, parts in turns:
-        if role == "assistant":
-            content = "\n".join(part for part in parts if isinstance(part, str))
+    for is_bot, group in groups:
+        if is_bot:
+            if not history:
+                history.append(
+                    ModelRequest.user_text_prompt("[earlier message unavailable]")
+                )
+
+            content = "\n".join(
+                (m.clean_content or m.content or "").strip() or "[empty message]"
+                for m in group
+            )
+
             history.append(ModelResponse(parts=[TextPart(content=content)]))
         else:
+            parts = [part for m in group for part in await build_user_parts(m)]
             history.append(ModelRequest(parts=[UserPromptPart(content=parts)]))
 
     return history, prompt
@@ -195,74 +180,37 @@ async def build_reply_context(
 class DiscordBot(discord.Client):
     def __init__(
         self,
-        name: str,
-        agent: Agent[AgentDeps, str] | None,
+        account: AccountConfig,
         *,
-        model_id: str | None,
         guild_id: int,
         owner_id: int,
         rate_limiter: RateLimiter,
-        cost: ModelCost,
         session: aiohttp.ClientSession,
-        prompt: str = "prompt.md.jinja",
     ) -> None:
+        self.account = account
+        self.agent = build_agent(account)
+
         super().__init__(
-            intents=INTENTS if agent is not None else discord.Intents.none()
+            intents=INTENTS if self.agent is not None else discord.Intents.none()
         )
 
-        self.name = name
-        self.model_id = model_id
-        self.agent = agent
         self.guild_id = guild_id
         self.owner_id = owner_id
         self.rate_limiter = rate_limiter
-        self.cost = cost
         self.session = session
         self.static_instructions: str | None = None
         self.histories: dict[int, list[ModelMessage]] = {}
 
-        environment = Environment(
-            loader=FileSystemLoader(TEMPLATES_PATH),
-            autoescape=select_autoescape(),
-            trim_blocks=True,
-            lstrip_blocks=True,
-        )
-
-        self.prompt = (
-            environment.get_template(prompt)
-            if (TEMPLATES_PATH / prompt).is_file()
-            else environment.from_string(prompt)
-        )
-
-        self.context_prompt = environment.get_template(CONTEXT_TEMPLATE)
-
-        if self.agent is not None:
-
-            @self.agent.instructions(name="context", on_change="append")
-            def channel_context(ctx: RunContext[AgentDeps]) -> str:
-                now = datetime.now().astimezone()
-                message = ctx.deps.message
-                members = (
-                    sorted(message.guild.members, key=lambda member: member.id)
-                    if message.guild is not None
-                    else []
-                )
-
-                return self.context_prompt.render(
-                    message=message,
-                    members=members,
-                    today=now.strftime("%A, %B %d, %Y (%Z)"),
-                )
-
     async def on_ready(self) -> None:
         if self.user is not None:
-            self.static_instructions = self.prompt.render(
-                name=self.name,
-                model_id=self.model_id,
+            self.static_instructions = render_block(
+                "system",
+                name=self.account.name,
+                model_id=self.account.model,
                 user=self.user,
             )
 
-        print(f"Started {self.name} bot.")
+        print(f"Started {self.account.name} bot.")
 
     async def on_message(self, message: discord.Message) -> None:
         if (
@@ -276,24 +224,15 @@ class DiscordBot(discord.Client):
         if message.guild is None or message.guild.id != self.guild_id:
             return
 
-        is_mentioned = any(user.id == self.user.id for user in message.mentions)
-
-        parent = (
-            await resolve_parent(message) if message.reference is not None else None
-        )
-
+        parent = await resolve_parent(message)
+        is_mentioned = self.user in message.mentions
         is_reply = parent is not None and parent.author.id == self.user.id
 
         if not (is_mentioned or is_reply):
             return
 
-        context = RequestContext(
-            guild_id=message.guild.id,
-            user_id=message.author.id,
-        )
-
         if message.author.id != self.owner_id and not self.rate_limiter.can_use(
-            context
+            message.guild.id, message.author.id
         ):
             await message.reply(
                 "You have reached your usage limit. Please try again later.",
@@ -312,21 +251,15 @@ class DiscordBot(discord.Client):
         async with message.channel.typing():
             result = await self.agent.run(
                 prompt,
-                deps=AgentDeps(message=message, session=self.session),
+                deps=AgentDeps(message=message, http_session=self.session),
                 message_history=history,
                 instructions=self.static_instructions,
             )
 
-        usage = result.usage
-
         self.rate_limiter.log_usage(
-            Request(
-                cost=self.cost,
-                context=context,
-                input_tokens=usage.input_tokens,
-                cached_input_tokens=usage.cache_read_tokens,
-                output_tokens=usage.output_tokens,
-            )
+            message.guild.id,
+            message.author.id,
+            self.account.cost.calculate(result.usage),
         )
 
         output = result.output.strip()
@@ -339,72 +272,30 @@ class DiscordBot(discord.Client):
                 self.histories.pop(next(iter(self.histories)))
 
 
-async def run_bot(bot: DiscordBot, token: str) -> None:
+async def run_bot(bot: DiscordBot) -> None:
     async with bot:
-        await bot.start(token)
+        await bot.start(bot.account.discord_token)
 
 
 async def main() -> None:
-    guild_id = int(os.environ["GUILD_ID"])
-    owner_id = int(os.environ["OWNER_ID"])
-
     config = Config.load()
-
-    rate_limiter = RateLimiter.from_config(config.rate_limits)
+    rate_limiter = RateLimiter(config.rate_limits)
     timeout = aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        bots: list[tuple[DiscordBot, str]] = []
-
-        for account in config.accounts:
-            token = resolve_secret(account.discord_token)
-
-            if not token:
-                continue
-
-            model = (
-                build_model(account.provider, account.model)
-                if account.provider and account.model
-                else None
+        bots = [
+            DiscordBot(
+                account,
+                guild_id=config.guild_id,
+                owner_id=config.owner_id,
+                rate_limiter=rate_limiter,
+                session=session,
             )
+            for account in config.accounts
+            if account.discord_token
+        ]
 
-            model_settings = ModelSettings(
-                cache=True,
-                framing_announcement="always",
-            )
-
-            if account.reasoning_effort is not None:
-                model_settings["thinking"] = account.reasoning_effort
-
-            agent = (
-                Agent(
-                    model=model,
-                    deps_type=AgentDeps,
-                    model_settings=model_settings,
-                    tools=[bash, web_search],
-                )
-                if model is not None
-                else None
-            )
-
-            bots.append(
-                (
-                    DiscordBot(
-                        account.name,
-                        agent,
-                        model_id=account.model,
-                        guild_id=guild_id,
-                        owner_id=owner_id,
-                        rate_limiter=rate_limiter,
-                        cost=account.cost,
-                        session=session,
-                        prompt=account.prompt or DEFAULT_PROMPT,
-                    ),
-                    token,
-                )
-            )
-
-        await asyncio.gather(*(run_bot(bot, token) for bot, token in bots))
+        await asyncio.gather(*(run_bot(bot) for bot in bots))
 
 
 if __name__ == "__main__":

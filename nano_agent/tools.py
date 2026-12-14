@@ -1,7 +1,7 @@
 import asyncio
-from dataclasses import dataclass
 import os
 import shlex
+from dataclasses import dataclass
 
 import aiohttp
 import discord
@@ -15,29 +15,14 @@ EXA_SEARCH_URL = "https://api.exa.ai/search"
 @dataclass
 class AgentDeps:
     message: discord.Message
-    session: aiohttp.ClientSession
+    http_session: aiohttp.ClientSession
 
+
+# fmt: off
 PASTA_ARGUMENTS = [
-    "--quiet",
-    "--config-net",
-    "--no-map-gw",
-    "-4",
-    "-a",
-    "198.18.0.2",
-    "-n",
-    "24",
-    "-g",
-    "198.18.0.1",
-    "-D",
-    "1.1.1.1",
-    "-T",
-    "none",
-    "-U",
-    "none",
-    "-t",
-    "none",
-    "-u",
-    "none",
+    "--quiet", "--config-net", "--no-map-gw", "-4",
+    "-a", "198.18.0.2", "-n", "24", "-g", "198.18.0.1", "-D", "1.1.1.1",
+    "-T", "none", "-U", "none", "-t", "none", "-u", "none",
 ]
 
 BLOCKED_CIDRS = [
@@ -49,68 +34,26 @@ BLOCKED_CIDRS = [
 ]
 
 BWRAP_ARGUMENTS = [
-    "--unshare-all",
-    "--share-net",
-    "--die-with-parent",
-    "--new-session",
-    "--clearenv",
-    "--setenv",
-    "PATH",
-    "/usr/bin:/bin",
-    "--setenv",
-    "HOME",
-    "/tmp",
-    "--setenv",
-    "TERM",
-    "dumb",
-    "--ro-bind",
-    "/usr",
-    "/usr",
-    "--symlink",
-    "usr/bin",
-    "/bin",
-    "--symlink",
-    "usr/sbin",
-    "/sbin",
-    "--symlink",
-    "usr/lib",
-    "/lib",
-    "--symlink",
-    "usr/lib64",
-    "/lib64",
-    "--ro-bind-data",
-    "3",
-    "/etc/resolv.conf",
-    "--ro-bind-data",
-    "4",
-    "/etc/hosts",
-    "--ro-bind",
-    "/etc/nsswitch.conf",
-    "/etc/nsswitch.conf",
-    "--ro-bind",
-    "/etc/ssl",
-    "/etc/ssl",
-    "--ro-bind",
-    "/etc/pki",
-    "/etc/pki",
-    "--ro-bind-try",
-    "/etc/crypto-policies",
-    "/etc/crypto-policies",
-    "--ro-bind-try",
-    "/etc/ca-certificates",
-    "/etc/ca-certificates",
-    "--ro-bind-try",
-    "/etc/alternatives",
-    "/etc/alternatives",
-    "--proc",
-    "/proc",
-    "--dev",
-    "/dev",
-    "--tmpfs",
-    "/tmp",
-    "--chdir",
-    "/tmp",
+    "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--clearenv",
+    "--setenv", "PATH", "/usr/bin:/bin",
+    "--setenv", "HOME", "/tmp",
+    "--setenv", "TERM", "dumb",
+    "--ro-bind", "/usr", "/usr",
+    "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/sbin", "/sbin",
+    "--symlink", "usr/lib", "/lib",
+    "--symlink", "usr/lib64", "/lib64",
+    "--ro-bind-data", "3", "/etc/resolv.conf",
+    "--ro-bind-data", "4", "/etc/hosts",
+    "--ro-bind", "/etc/nsswitch.conf", "/etc/nsswitch.conf",
+    "--ro-bind", "/etc/ssl", "/etc/ssl",
+    "--ro-bind", "/etc/pki", "/etc/pki",
+    "--ro-bind-try", "/etc/crypto-policies", "/etc/crypto-policies",
+    "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+    "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp",
 ]
+# fmt: on
 
 SANDBOX_SCRIPT = "\n".join(
     [
@@ -123,6 +66,13 @@ SANDBOX_SCRIPT = "\n".join(
         ),
     ]
 )
+
+
+def truncate(output: str) -> str:
+    if len(output) > MAX_OUTPUT_CHARS:
+        return f"{output[:MAX_OUTPUT_CHARS]}\n...(truncated)"
+
+    return output
 
 
 async def bash(command: str) -> str:
@@ -162,12 +112,7 @@ async def bash(command: str) -> str:
     if process.returncode != 0:
         parts.append(f"exit code: {process.returncode}")
 
-    output = "\n\n".join(parts) or "(no output)"
-
-    if len(output) > MAX_OUTPUT_CHARS:
-        return f"{output[:MAX_OUTPUT_CHARS]}\n...(truncated)"
-
-    return output
+    return truncate("\n\n".join(parts) or "(no output)")
 
 
 async def web_search(
@@ -179,7 +124,7 @@ async def web_search(
     if not api_key:
         return "EXA_API_KEY is not set."
 
-    async with ctx.deps.session.post(
+    async with ctx.deps.http_session.post(
         EXA_SEARCH_URL,
         headers={"x-api-key": api_key},
         json={
@@ -190,9 +135,7 @@ async def web_search(
         },
     ) as response:
         response.raise_for_status()
-        data = await response.json()
-
-    results = data.get("results", [])
+        results = (await response.json()).get("results", [])
 
     if not results:
         return "No results found."
@@ -201,15 +144,11 @@ async def web_search(
 
     for item in results:
         title = item.get("title") or "(untitled)"
-        url = item.get("url") or ""
-        published = item.get("publishedDate")
-        highlights = "\n".join(item.get("highlights") or [])
-        header = f"{title} ({published})\n{url}" if published else f"{title}\n{url}"
-        formatted.append(f"{header}\n{highlights}" if highlights else header)
 
-    output = "\n\n".join(formatted)
+        if published := item.get("publishedDate"):
+            title = f"{title} ({published})"
 
-    if len(output) > MAX_OUTPUT_CHARS:
-        return f"{output[:MAX_OUTPUT_CHARS]}\n...(truncated)"
+        lines = [title, item.get("url") or "", *(item.get("highlights") or [])]
+        formatted.append("\n".join(lines))
 
-    return output
+    return truncate("\n\n".join(formatted))
