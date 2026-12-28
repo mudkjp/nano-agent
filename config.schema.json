@@ -35,11 +35,26 @@
                     "type": "string"
                 },
                 "provider": {
-                    "$ref": "#/$defs/Provider"
+                    "title": "Provider",
+                    "type": "string"
                 },
                 "model": {
                     "title": "Model",
                     "type": "string"
+                },
+                "provider_settings": {
+                    "additionalProperties": {
+                        "$ref": "#/$defs/JsonValue"
+                    },
+                    "title": "Provider Settings",
+                    "type": "object"
+                },
+                "model_settings": {
+                    "additionalProperties": {
+                        "$ref": "#/$defs/JsonValue"
+                    },
+                    "title": "Model Settings",
+                    "type": "object"
                 },
                 "cost": {
                     "$ref": "#/$defs/ModelCost"
@@ -54,6 +69,7 @@
             "title": "AccountConfig",
             "type": "object"
         },
+        "JsonValue": {},
         "ModelCost": {
             "additionalProperties": false,
             "properties": {
@@ -82,14 +98,6 @@
             },
             "title": "ModelCost",
             "type": "object"
-        },
-        "Provider": {
-            "enum": [
-                "openai",
-                "openrouter",
-                "google"
-            ],
-            "type": "string"
         },
         "RateLimit": {
             "additionalProperties": false,

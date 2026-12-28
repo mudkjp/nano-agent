@@ -1,12 +1,9 @@
 import json
 from pathlib import Path
-from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 from pydantic_ai import RunUsage
 from pydantic_ai.settings import ThinkingLevel
-
-type Provider = Literal["openai", "openrouter", "google"]
 
 
 class ModelCost(BaseModel, extra="forbid"):
@@ -42,8 +39,10 @@ class ModelConfig(BaseModel, extra="forbid"):
 class AccountConfig(ModelConfig, extra="forbid"):
     name: str
     discord_token: str
-    provider: Provider
+    provider: str
     model: str
+    provider_settings: dict[str, JsonValue] = Field(default_factory=dict)
+    model_settings: dict[str, JsonValue] = Field(default_factory=dict)
     cost: ModelCost = Field(default_factory=ModelCost)
 
 

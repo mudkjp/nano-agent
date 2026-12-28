@@ -21,7 +21,9 @@ from pydantic_ai import (
     UserContent,
     UserPromptPart,
 )
-from pydantic_ai.models.openrouter import OpenRouterModelSettings
+from pydantic_ai.models import Model, infer_model
+from pydantic_ai.providers import infer_provider_class
+from pydantic_ai.settings import ModelSettings
 
 from .config import AccountConfig, Config
 from .limiter import RateLimiter
@@ -56,22 +58,26 @@ def create_instruction(
 
 
 def build_agent(account: AccountConfig) -> Agent[AgentDeps, str]:
-    if account.provider == "openai" and not os.getenv("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is required.")
+    model: str | Model = f"{account.provider}:{account.model}"
 
-    model_settings: OpenRouterModelSettings = {
+    if account.provider_settings:
+        provider_class = infer_provider_class(account.provider)
+
+        model = infer_model(
+            model, provider_factory=lambda _: provider_class(**account.provider_settings)
+        )
+
+    model_settings: ModelSettings = {
         "cache": True,
         "framing_announcement": "always",
+        **account.model_settings,
     }
 
-    if account.provider == "openrouter":
-        model_settings["openrouter_provider"] = {"sort": "price"}
-
     if account.reasoning_effort is not None:
-        model_settings["thinking"] = account.reasoning_effort
+        model_settings.setdefault("thinking", account.reasoning_effort)
 
     return Agent(
-        f"{account.provider}:{account.model}",
+        model,
         deps_type=AgentDeps,
         model_settings=model_settings,
         instructions=[
